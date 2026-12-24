@@ -1,32 +1,21 @@
-use polling::AsRawSource;
-use polling::AsSource;
-use polling::{Event, Events, Poller};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use polling::Events;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::os::fd::AsRawFd;
 use std::rc::Rc;
-use std::task::ContextBuilder;
-use std::task::LocalWaker;
-use std::task::Waker;
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[allow(unused_imports)]
-use log::{debug, error, info, trace, warn};
-
+use super::net_task::TaskWake;
+use super::reactor::Reactor;
 use crate::NetTask;
 
-//#[derive(Default)]
 struct NetExecutorInner {
-    poller: Poller,
-    map: HashMap<usize, LocalWaker>,
-    queue: Vec<NetTask>,
-    timeouts: HashMap<usize, (Instant, Duration)>,
+    reactor: Rc<Reactor>,
+    tasks: RefCell<Vec<NetTask>>,
+    running: Cell<bool>,
 }
 
 #[derive(Clone)]
-pub struct NetExecutor(Rc<RefCell<NetExecutorInner>>);
+pub struct NetExecutor(Rc<NetExecutorInner>);
 
 impl Default for NetExecutor {
     fn default() -> Self {
@@ -36,188 +25,85 @@ impl Default for NetExecutor {
 
 impl NetExecutor {
     pub fn new() -> Self {
-        NetExecutor(Rc::new(RefCell::new(NetExecutorInner {
-            poller: Poller::new().unwrap(),
-            map: HashMap::new(),
-            queue: Vec::new(),
-            timeouts: HashMap::new(),
-        })))
+        Self(Rc::new(NetExecutorInner {
+            reactor: Rc::new(Reactor::new().expect("could not create the poller")),
+            tasks: RefCell::new(Vec::new()),
+            running: Cell::new(false),
+        }))
     }
 
-    pub fn set_timeout(self, fd: impl AsSource, time: Option<Duration>) {
-        match time {
-            Some(d) => {
-                self.0.borrow_mut().timeouts.insert(
-                    fd.source().as_raw_fd().try_into().unwrap(),
-                    (Instant::now(), d),
-                );
-            }
-            None => {
-                self.0
-                    .borrow_mut()
-                    .timeouts
-                    .remove(&fd.source().as_raw_fd().try_into().unwrap());
-            }
+    pub(crate) fn reactor(&self) -> &Rc<Reactor> {
+        &self.0.reactor
+    }
+
+    pub fn enqueue(self, mut task: NetTask) {
+        let poller = &self.reactor().poller;
+        if !task.wake.uses(poller) {
+            task.wake = TaskWake::new(poller);
         }
-    }
-
-    pub fn enqueue(self, task: NetTask) {
-        trace!("Queueing Task");
-        self.0.borrow_mut().queue.push(task);
-        trace!("Queued Task");
-    }
-
-    pub fn preregister(self, raw: impl AsRawSource) {
-        let fd: usize = raw.raw().try_into().unwrap();
-
-        unsafe {
-            self.0.borrow().poller.add(raw, Event::none(fd)).unwrap();
-            trace!("Added fd #{fd} to Poller");
-        }
-    }
-
-    pub fn unregister(self, raw: impl AsSource) {
-        let fd: usize = raw.source().as_raw_fd().try_into().unwrap();
-        trace!("Unregistering fd #{fd} from poller");
-        self.0.borrow().poller.delete(&raw).unwrap();
-        self.set_timeout(raw, None);
-    }
-
-    pub fn register(self, raw: impl AsSource, waker: LocalWaker) {
-        let fd: usize = raw.source().as_raw_fd().try_into().unwrap();
-        trace!("Registering fd #{fd} with NetExecutor");
-        self.0.borrow_mut().map.insert(fd, waker);
-        trace!("Added fd #{fd} to NetExecutor's Map");
-
-        self.0
-            .borrow()
-            .poller
-            .modify(raw, Event::readable(fd))
-            .unwrap();
-        trace!("Added fd #{fd} to Poller");
+        self.0.tasks.borrow_mut().push(task);
     }
 
     pub fn spawn(self, future: impl Future<Output = ()> + 'static) {
-        let future = Box::pin(future);
-        trace!("Spawning task with NetExecutor");
-        let task = NetTask::new(future, self.clone());
+        let task = NetTask::new(Box::pin(future), self.clone());
         self.enqueue(task);
-        trace!("Added task to NetExecutor's queue");
     }
 
+    /// Drive the executor indefinitely. Do not call it from one of its tasks.
     pub fn run(self) {
-        loop {
-            loop {
-                let mut queue = std::mem::take(&mut self.0.borrow_mut().queue);
-                let queue_size = queue.len();
-                if queue_size == 0 {
-                    break;
-                }
-
-                trace!("Starting NetExecutor loop with {queue_size} tasks");
-                for task in queue.drain(0..) {
-                    let task: Rc<NetTask> = Rc::new(task);
-                    let _ = unsafe {
-                        task.poll(
-                            &mut ContextBuilder::from_waker(Waker::noop())
-                                .local_waker(&task.clone().into())
-                                .build(),
-                        )
-                    };
-                }
-            }
-
-            trace!("Polling");
-            let events = {
-                let mut events = Events::new();
-                self.0
-                    .borrow()
-                    .poller
-                    .wait(&mut events, Some(Duration::new(100000, 0)))
-                    .unwrap();
-                events
-            };
-            let events_len = events.len();
-            trace!("Recieved {events_len} events from Poller");
-            for event in events.iter() {
-                let waker = {
-                    let mut inner = self.0.borrow_mut();
-                    inner.map.remove(&event.key)
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-
-            trace!("Reviewing timeouts");
-            let timeouts = self
-                .0
-                .borrow()
-                .timeouts
-                .iter()
-                .filter_map(|(k, (i, d))| match i.elapsed() > *d {
-                    true => Some(*k),
-                    false => None,
-                })
-                .collect::<Vec<usize>>();
-
-            let timeouts_len = timeouts.len();
-            trace!("Timing out {timeouts_len} fds");
-            let _ = timeouts
-                .iter()
-                .filter_map(|fd| self.0.borrow_mut().map.remove(fd))
-                .collect::<Vec<LocalWaker>>();
-        }
+        self.drive(None);
     }
 
+    /// Drive tasks until they finish or the time budget expires. A poll cannot
+    /// be interrupted. Pending tasks can continue in a later call.
     pub fn run_for(&self, duration: Duration) {
-        let start = Instant::now();
-        while start.elapsed() < duration {
-            loop {
-                let mut queue = std::mem::take(&mut self.0.borrow_mut().queue);
-                if queue.is_empty() {
-                    break;
-                }
-                for task in queue.drain(0..) {
-                    let task: Rc<NetTask> = Rc::new(task);
-                    let _ = unsafe {
-                        task.poll(
-                            &mut ContextBuilder::from_waker(Waker::noop())
-                                .local_waker(&task.clone().into())
-                                .build(),
-                        )
-                    };
-                }
+        self.drive(Some(duration));
+    }
+
+    fn drive(&self, budget: Option<Duration>) {
+        assert!(!self.0.running.replace(true), "executor is already running");
+        let _running = Running(&self.0.running);
+        let started = Instant::now();
+        let mut events = Events::new();
+        loop {
+            let remaining = || budget.map(|limit| limit.saturating_sub(started.elapsed()));
+            if remaining() == Some(Duration::ZERO) {
+                break;
             }
 
-            let mut events = Events::new();
-            self.0
-                .borrow()
-                .poller
-                .wait(&mut events, Some(Duration::from_millis(10)))
-                .unwrap();
-
-            for event in events.iter() {
-                let waker = {
-                    let mut inner = self.0.borrow_mut();
-                    inner.map.remove(&event.key)
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
+            // Do not hold the task-list borrow while polling user code. Wakers
+            // can mark a task ready, but only this loop can poll its future.
+            let tasks = self.0.tasks.take();
+            for mut task in tasks {
+                if task.poll_if_ready().is_pending() {
+                    self.0.tasks.borrow_mut().push(task);
                 }
             }
 
-            let timeouts = self
-                .0
-                .borrow()
-                .timeouts
-                .iter()
-                .filter_map(|(k, (i, d))| if i.elapsed() > *d { Some(*k) } else { None })
-                .collect::<Vec<usize>>();
-
-            for fd in timeouts {
-                self.0.borrow_mut().map.remove(&fd);
+            let tasks = self.0.tasks.borrow();
+            if budget.is_some() && tasks.is_empty() {
+                break;
             }
+            let ready = tasks.iter().any(|task| task.wake.is_ready());
+            drop(tasks);
+            // Check for I/O even when tasks wake themselves, but do not block
+            // if another task can already run.
+            let timeout = if ready {
+                Some(Duration::ZERO)
+            } else {
+                remaining()
+            };
+            self.reactor()
+                .wait(&mut events, timeout)
+                .expect("poller wait failed");
         }
+    }
+}
+
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }

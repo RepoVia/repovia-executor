@@ -33,7 +33,7 @@ impl Future for AsyncTcpStreamFuture<'_> {
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 trace!("Poll returned WouldBlock");
-                self.listener.register(ctx.local_waker().clone());
+                self.listener.wait_readable(ctx.local_waker().clone())?;
                 Poll::Pending
             }
             Err(e) => Ready(Err(Box::new(e))),

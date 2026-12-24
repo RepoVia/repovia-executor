@@ -1,25 +1,14 @@
-use std::io::BufReader;
-use std::io::Write;
+use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::task::LocalWaker;
 use std::time::Duration;
 
-use crate::AsyncReadLineFuture;
-use crate::AsyncWriteAllFuture;
-use crate::NetExecutor;
-
-#[allow(unused_imports)]
-use log::{debug, error, info, trace, warn};
+use crate::executor::Registration;
+use crate::{AsyncReadLineFuture, AsyncWriteAllFuture, NetExecutor};
 
 pub struct AsyncTcpStream {
+    registration: Registration,
     reader: BufReader<TcpStream>,
-    executor: NetExecutor,
-}
-
-impl Drop for AsyncTcpStream {
-    fn drop(&mut self) {
-        self.executor.clone().unregister(self.reader.get_ref());
-    }
 }
 
 impl AsyncTcpStream {
@@ -27,27 +16,34 @@ impl AsyncTcpStream {
         stream: TcpStream,
         executor: NetExecutor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        trace!("Setting TcpStream to non-blocking");
         stream.set_nonblocking(true)?;
-        let this = AsyncTcpStream {
+        let registration = executor.reactor().add(&stream)?;
+        Ok(Self {
+            registration,
             reader: BufReader::new(stream),
-            executor: executor.clone(),
-        };
-        executor.preregister(this.reader.get_ref());
-        Ok(this)
+        })
     }
 
+    /// Legacy setting. Expiry can discard a socket's waiter; it does not
+    /// complete a blocked operation with a timeout error.
     pub fn set_timeout(&self, duration: Option<Duration>) {
-        self.executor
-            .clone()
-            .set_timeout(self.reader.get_ref(), duration)
+        self.registration.set_timeout(duration);
     }
 
     pub fn register(&self, waker: LocalWaker) {
-        self.executor.clone().register(self.reader.get_ref(), waker)
+        self.wait_readable(waker)
+            .expect("could not arm read readiness");
     }
 
-    pub fn reader(&mut self) -> &mut BufReader<TcpStream> {
+    pub(crate) fn wait_readable(&self, waker: LocalWaker) -> io::Result<()> {
+        self.registration.readable(waker)
+    }
+
+    pub(crate) fn wait_writable(&self, waker: LocalWaker) -> io::Result<()> {
+        self.registration.writable(waker)
+    }
+
+    pub(crate) fn reader(&mut self) -> &mut BufReader<TcpStream> {
         &mut self.reader
     }
 
@@ -55,7 +51,7 @@ impl AsyncTcpStream {
         AsyncReadLineFuture::new(self)
     }
 
-    pub fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         self.reader.get_ref().write(buf)
     }
 
