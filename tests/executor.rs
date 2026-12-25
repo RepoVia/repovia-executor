@@ -7,12 +7,128 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::pin::pin;
 use std::rc::Rc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
 use std::task::{LocalWaker, Poll};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(2);
+const LONG_BUDGET: Duration = Duration::from_secs(30);
+
+fn assert_returns(f: impl FnOnce() + Send + 'static) {
+    // Create the !Send executor on the worker. On timeout, do not join a
+    // worker that could be stuck in an unbounded reactor wait.
+    let (finished_tx, finished_rx) = channel();
+    let worker = thread::spawn(move || {
+        f();
+        let _ = finished_tx.send(());
+    });
+    assert_ne!(
+        finished_rx.recv_timeout(LIMIT),
+        Err(RecvTimeoutError::Timeout),
+        "executor did not return within {LIMIT:?}"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn run_returns_when_empty() {
+    assert_returns(|| NetExecutor::new().run());
+}
+
+#[test]
+fn run_drains_after_wake_and_can_be_reused() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        let (wake_tx, wake_rx) = channel::<std::task::Waker>();
+        let sender = thread::spawn(move || {
+            let waker = wake_rx.recv_timeout(LIMIT).unwrap();
+            waker.wake_by_ref();
+            waker
+        });
+        let (done_tx, done_rx) = channel();
+        let mut wake_tx = Some(wake_tx);
+        executor.clone().spawn(poll_fn(move |cx| {
+            if let Some(tx) = wake_tx.take() {
+                tx.send(cx.waker().clone()).unwrap();
+                Poll::Pending
+            } else {
+                done_tx.send("first").unwrap();
+                Poll::Ready(())
+            }
+        }));
+        executor.clone().run();
+        assert_eq!(done_rx.try_recv().unwrap(), "first");
+
+        let stale_waker = sender.join().unwrap();
+        stale_waker.wake();
+        let (done_tx, done_rx) = channel();
+        executor.clone().spawn(async move {
+            done_tx.send("second").unwrap();
+        });
+        executor.run();
+        assert_eq!(done_rx.try_recv().unwrap(), "second");
+    });
+}
+
+#[test]
+fn run_for_returns_early_when_empty_or_drained() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        executor.run_for(LONG_BUDGET);
+        let (done_tx, done_rx) = channel();
+        executor
+            .clone()
+            .spawn(async move { done_tx.send(()).unwrap() });
+        executor.run_for(LONG_BUDGET);
+        done_rx.try_recv().unwrap();
+    });
+}
+
+#[test]
+fn run_for_keeps_pending_task_after_deadline() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        let (wake_tx, wake_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let mut wake_tx = Some(wake_tx);
+        executor.clone().spawn(poll_fn(move |cx| {
+            if let Some(tx) = wake_tx.take() {
+                tx.send(cx.waker().clone()).unwrap();
+                Poll::Pending
+            } else {
+                done_tx.send(()).unwrap();
+                Poll::Ready(())
+            }
+        }));
+
+        let budget = Duration::from_millis(100);
+        let started = Instant::now();
+        executor.run_for(budget);
+        assert!(started.elapsed() >= budget, "returned with a pending task");
+        assert_eq!(done_rx.try_recv(), Err(TryRecvError::Empty));
+
+        wake_rx.try_recv().unwrap().wake();
+        executor.run_for(LONG_BUDGET);
+        done_rx.try_recv().unwrap();
+    });
+}
+
+#[test]
+fn run_for_does_not_interrupt_a_poll_at_the_deadline() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        let budget = Duration::from_millis(100);
+        let (done_tx, done_rx) = channel();
+        executor.clone().spawn(async move {
+            // Intentionally block one poll until after the drive deadline.
+            thread::sleep(budget);
+            done_tx.send(()).unwrap();
+        });
+        executor.run_for(budget);
+        done_rx.try_recv().unwrap();
+    });
+}
 
 fn tcp_pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
     let client = TcpStream::connect_timeout(&listener.local_addr().unwrap(), LIMIT).unwrap();

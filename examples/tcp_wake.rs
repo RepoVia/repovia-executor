@@ -1,3 +1,7 @@
+//! Demonstrates a socket-readiness wake on a localhost TCP connection.
+//!
+//! Run with `cargo run --locked --example tcp_wake`.
+
 use repovia_executor::{AsyncTcpStream, NetExecutor};
 use std::cell::RefCell;
 use std::future::{poll_fn, Future};
@@ -21,6 +25,7 @@ fn report(event: impl Into<String>) {
     TRACE.with_borrow_mut(|events| events.push(event));
 }
 
+// Record the reactor's wake trace, not a message from the sending thread.
 struct ReadinessLog;
 
 impl log::Log for ReadinessLog {
@@ -73,6 +78,8 @@ fn run_lesson() -> Vec<String> {
     executor.clone().spawn(async move {
         let mut read_line = pin!(stream.read_line());
         let mut first = Some(pending_tx);
+        // Observe the read future's real Poll result without changing its waker.
+        // Returning that result lets the outer .await suspend or resume as usual.
         let line = poll_fn(|cx| {
             report(if first.is_some() { "poll" } else { "repoll" });
             let result = read_line.as_mut().poll(cx);

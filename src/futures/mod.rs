@@ -1,3 +1,6 @@
+//! Concrete TCP futures. Each attempts I/O during `poll` and arms readiness
+//! only if the operation would block.
+
 mod read_line;
 mod tcp_stream;
 mod write_all;

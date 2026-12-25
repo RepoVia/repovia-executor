@@ -63,11 +63,11 @@ regression tests use signals, not fixed sleeps, to order the reads and writes.
 
 ## Limits and API changes
 
-- Use `run_for` to finish when no tasks remain or when the time budget expires.
-  It cannot interrupt a running poll, and it does not cancel pending tasks.
-  `run` still drives the executor indefinitely. Do not call either from inside
-  a task on the same executor. A pending task that owns a clone of its executor
-  can keep it alive.
+- `run` and `run_for` return when no tasks remain, including when the executor
+  starts empty. Pending tasks still count. `run_for` also returns when its time
+  budget expires, without interrupting a running poll or cancelling pending
+  tasks. Do not call either method from inside a task on the same executor.
+  A pending task that owns a clone of its executor can keep it alive.
 - Use `AsyncTcpStream::new` or `AsyncTcpListener::new` to register a source.
   Raw registration and raw timeout methods on `NetExecutor` are no longer
   public. The stream's mutable `reader` accessor is now internal so callers
