@@ -25,7 +25,7 @@ fn report(event: impl Into<String>) {
     TRACE.with_borrow_mut(|events| events.push(event));
 }
 
-// Record the reactor's wake trace, not a message from the sending thread.
+// Record the executor's wake trace, not a message from the sending thread.
 struct ReadinessLog;
 
 impl log::Log for ReadinessLog {

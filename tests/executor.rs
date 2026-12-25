@@ -17,7 +17,7 @@ const LONG_BUDGET: Duration = Duration::from_secs(30);
 
 fn assert_returns(f: impl FnOnce() + Send + 'static) {
     // Create the !Send executor on the worker. On timeout, do not join a
-    // worker that could be stuck in an unbounded reactor wait.
+    // worker that could be stuck in an unbounded poller wait.
     let (finished_tx, finished_rx) = channel();
     let worker = thread::spawn(move || {
         f();
@@ -299,4 +299,58 @@ fn dropping_the_stream_closes_its_registered_socket() {
     // The client sees EOF even though the poller is still alive.
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     drop(executor);
+}
+
+#[test]
+fn dropping_executor_drops_task_with_armed_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_client, server) = tcp_pair(&listener);
+    let executor = NetExecutor::new();
+    let mut stream = AsyncTcpStream::new(server, executor.clone()).unwrap();
+    let probe = Rc::new(());
+    let task_lifetime = Rc::downgrade(&probe);
+    let (pending_tx, pending_rx) = channel();
+
+    executor.clone().spawn(async move {
+        let _probe = probe;
+        let mut read = pin!(stream.read_line());
+        poll_fn(|cx| {
+            let result = read.as_mut().poll(cx);
+            assert!(result.is_pending());
+            pending_tx.send(()).unwrap();
+            result
+        })
+        .await
+        .unwrap();
+    });
+
+    executor.run_for(Duration::from_millis(50));
+    pending_rx.try_recv().expect("read never reached Pending");
+    assert!(task_lifetime.upgrade().is_some());
+    drop(executor);
+    assert!(task_lifetime.upgrade().is_none());
+}
+
+#[test]
+fn stream_outlives_executor_but_cannot_arm_another_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut client, server) = tcp_pair(&listener);
+    client.set_read_timeout(Some(LIMIT)).unwrap();
+    let executor = NetExecutor::new();
+    let mut stream = AsyncTcpStream::new(server, executor.clone()).unwrap();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pin!(stream.read_line()).poll(&mut cx).is_pending());
+    drop(executor);
+
+    stream.set_timeout(Some(LIMIT));
+    assert_eq!(stream.write(b"x").unwrap(), 1);
+    let mut byte = [0];
+    client.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"x");
+    assert!(matches!(
+        pin!(stream.read_line()).poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    drop(stream);
+    assert_eq!(client.read(&mut byte).unwrap(), 0);
 }

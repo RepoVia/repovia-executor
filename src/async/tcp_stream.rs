@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::executor::Registration;
 use crate::{AsyncReadLineFuture, AsyncWriteAllFuture, NetExecutor};
 
-/// A nonblocking TCP stream associated with one executor's reactor.
+/// A nonblocking TCP stream associated with one executor.
 ///
 /// Read futures share a buffered reader across lines. Write operations use
 /// the underlying socket directly. The registration has one readiness slot.
@@ -28,7 +28,7 @@ impl AsyncTcpStream {
         executor: NetExecutor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         stream.set_nonblocking(true)?;
-        let registration = executor.reactor().add(&stream)?;
+        let registration = executor.add(&stream)?;
         Ok(Self {
             registration,
             reader: BufReader::new(stream),
@@ -37,9 +37,10 @@ impl AsyncTcpStream {
 
     /// Set a legacy waiter expiry measured from this call, or clear it with `None`.
     ///
-    /// This does not set an operation deadline. After a reactor wait, expiry
+    /// This does not set an operation deadline. After a poller wait, expiry
     /// can discard the socket's waiter without waking its task or returning a
-    /// timeout error. It does not shorten the reactor's wait.
+    /// timeout error. It does not shorten the poller's wait. After the executor
+    /// is dropped, this method has no effect.
     pub fn set_timeout(&self, duration: Option<Duration>) {
         self.registration.set_timeout(duration);
     }
@@ -49,7 +50,7 @@ impl AsyncTcpStream {
     ///
     /// # Panics
     ///
-    /// Panics if arming readiness fails.
+    /// Panics if arming readiness fails, including after the executor is dropped.
     pub fn register(&self, waker: LocalWaker) {
         self.wait_readable(waker)
             .expect("could not arm read readiness");

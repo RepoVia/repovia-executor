@@ -34,7 +34,7 @@ Ready("hello, executor!\n")
    nonblocking read. With no data yet, the socket returns `WouldBlock`.
 2. The future arms one-shot read interest, saves the current waker, and returns
    `Pending`. The example observes this result before it lets the client send.
-3. The OS reports read readiness. The reactor takes the saved waker and emits
+3. The OS reports read readiness. The executor takes the saved waker and emits
    `readiness wake` where it calls that waker. The client does not emit this event.
 4. The wake marks the task ready to poll. It does not run the future. The executor
    polls again, and the future returns `Ready` with the line. In general, a
@@ -54,9 +54,14 @@ regression tests use signals, not fixed sleeps, to order the reads and writes.
   it does more work per turn than a ready-task queue. Multiple wakes can set the
   same flag; completed tasks are removed even if someone still owns a waker.
 - A socket registration owns a duplicate of the socket descriptor and uses a
-  unique event key. On drop it removes its waiter and deletes the descriptor
+  unique event key. It holds a weak reference to the executor and shares the
+  poller for cleanup. On drop it clears any live waiter and deletes the descriptor
   from the poller before closing it. If deletion fails, it logs an error and
   leaves the duplicate open to preserve the poller's lifetime contract.
+  After the last executor handle drops, direct socket I/O still works. If an
+  operation would block, arming readiness fails. Reads and accepts return an
+  error, `write_all` returns `None`, and explicit `register` calls panic.
+  `set_timeout` has no effect after shutdown.
 - `read_line` retains bytes across polls and decodes UTF-8 only when it has a
   full line or reaches EOF. It includes the newline, returns an empty string at
   EOF with no bytes left, and has no maximum line length.

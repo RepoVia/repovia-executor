@@ -19,7 +19,7 @@ impl NetTask {
     pub fn new(future: BoxFuture, executor: NetExecutor) -> Self {
         Self {
             future: Some(future),
-            wake: TaskWake::new(&executor.reactor().poller),
+            wake: TaskWake::new(executor.poller()),
         }
     }
 

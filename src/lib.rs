@@ -39,7 +39,7 @@
 //! assert_eq!(result.get(), 42);
 //! ```
 //!
-//! # Executor, waker, and reactor
+//! # Executor, waker, and socket readiness
 //!
 //! - **Executor:** [`NetExecutor::spawn`] boxes and pins the future in a task
 //!   and stores that task in a `Vec`. A new task starts ready. There is no
@@ -54,11 +54,11 @@
 //!   to the poller, not the future. It sets the flag and notifies the poller
 //!   on a false-to-true transition. Several wakes can result in one poll. The
 //!   context's thread-local `LocalWaker` schedules the same task from socket code.
-//! - **Reactor:** Between task passes, the executor calls the reactor, which
-//!   waits for OS socket readiness through `polling::Poller` and wakes the waiter
-//!   for the reported registration key. It neither polls futures nor transfers
-//!   bytes. If a task is already ready, the executor checks for events without
-//!   blocking.
+//! - **Socket readiness:** Between passes the executor waits for OS events with
+//!   `polling::Poller`. It takes and wakes the local waiter for each reported
+//!   key. If any task is ready, the executor checks for events without blocking.
+//!   Registrations hold a weak reference to the executor and keep the poller
+//!   alive to remove their descriptors safely after shutdown.
 //!
 //! # Follow one localhost TCP read
 //!
@@ -76,7 +76,7 @@
 //!    key, and returns `Pending`.
 //! 3. The adapter sees `Pending` and signals the client thread to send the line.
 //!    The client keeps the connection open until the reader finishes. The
-//!    reactor receives the readable event, removes the saved waker by key,
+//!    executor receives the readable event, removes the saved waker by key,
 //!    and logs `readiness wake` just before calling it. The waker marks the
 //!    task ready for another poll.
 //! 4. The executor polls the task again. The read future retries I/O, consumes

@@ -26,7 +26,7 @@ impl AsyncTcpListener {
     pub fn new(port: u16, executor: NetExecutor) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
-        let registration = executor.reactor().add(&listener)?;
+        let registration = executor.add(&listener)?;
         Ok(Self {
             registration,
             listener,
@@ -38,7 +38,7 @@ impl AsyncTcpListener {
     ///
     /// # Panics
     ///
-    /// Panics if arming readiness fails.
+    /// Panics if arming readiness fails, including after the executor is dropped.
     pub fn register(&self, waker: LocalWaker) {
         self.wait_readable(waker)
             .expect("could not arm accept readiness");
