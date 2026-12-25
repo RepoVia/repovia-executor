@@ -7,3 +7,7 @@ edition = "2021"
 [dependencies]
 log = "0.4"
 polling = "3.7.4"
+
+[[example]]
+name = "tcp_wake"
+test = true
