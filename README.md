@@ -33,6 +33,30 @@ future retries I/O. It might have to wait again. The tests delay a connection
 and a line until the respective futures return `Pending`, and hold back peer
 reads until a large write actually stalls.
 
+## Reading and writing concurrently
+
+Use `into_split()` to move the two directions into separate tasks on the
+same executor. For example, given a registered `stream` and its `executor`:
+
+```rust
+let (mut reader, mut writer) = stream.into_split()?;
+executor.clone().spawn(async move {
+    println!("{:?}", reader.read_line().await);
+});
+executor.clone().spawn(async move {
+    writer.write_all(b"hello\n").await.unwrap();
+});
+executor.run_for(std::time::Duration::from_secs(5));
+```
+
+The reader keeps any buffered bytes. The writer uses a cloned TCP descriptor
+and a separate poller registration on the same connection. This costs two
+extra descriptors (the clone and its registration duplicate) and can fail.
+Each direction has its own one-shot interest, so a read event leaves a
+blocked writer armed and vice versa. Each half inherits the stream timeout
+and has its own `set_timeout`. Dropping one half leaves the other usable
+and does not send a TCP shutdown.
+
 ## Stream deadlines
 
 `stream.set_timeout(Some(duration))` gives each subsequent `read_line` or
@@ -85,8 +109,10 @@ and listener `accept` have no such timeout.
   public. The stream's mutable `reader` accessor is now internal so callers
   cannot replace the socket behind the registration. `NetTask::poll` is now safe
   and requires `&mut self`.
-- There is one readiness waiter per socket. Concurrent operations on one
-  socket, general cancellation, and production scheduling are not supported.
+- Each half allows one pending operation through an exclusive mutable
+  borrow. There is no queue. Unsplit streams still operate sequentially.
+  Use one accept per listener and avoid overlapping manual registrations.
+  General cancellation and production scheduling are outside this example.
   Futures that require another runtime's I/O or timer driver do not work here.
 - **Breaking change:** `write_all().await` now returns `io::Result<()>` in
   place of `Option<()>` so callers can distinguish `TimedOut`, `WriteZero`,

@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 use crate::{executor::Operation, AsyncTcpStream};
 
-/// Reads one UTF-8 line while holding an exclusive borrow of the stream.
+/// Reads one UTF-8 line while holding an exclusive borrow of the read side.
 ///
 /// Bytes consumed before `Pending` stay in this future. Dropping it at that
 /// point does not put those bytes back into the stream's buffer.
