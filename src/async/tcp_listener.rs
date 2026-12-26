@@ -1,6 +1,5 @@
 //! A localhost listener and the readiness hook used by its accept future.
 
-use std::io;
 use std::net::TcpListener;
 use std::task::LocalWaker;
 
@@ -12,7 +11,7 @@ use crate::{AsyncTcpStreamFuture, NetExecutor};
 /// Only one readiness waker can be stored at a time. Do not wait on multiple
 /// accepts on the same listener at once.
 pub struct AsyncTcpListener {
-    registration: Registration,
+    pub(crate) registration: Registration,
     listener: TcpListener,
 }
 
@@ -40,12 +39,9 @@ impl AsyncTcpListener {
     ///
     /// Panics if arming readiness fails, including after the executor is dropped.
     pub fn register(&self, waker: LocalWaker) {
-        self.wait_readable(waker)
+        self.registration
+            .readable(waker)
             .expect("could not arm accept readiness");
-    }
-
-    pub(crate) fn wait_readable(&self, waker: LocalWaker) -> io::Result<()> {
-        self.registration.readable(waker)
     }
 
     /// Borrow the underlying listener, for example to obtain its local address.
@@ -56,7 +52,8 @@ impl AsyncTcpListener {
 
     /// Create a lazy future that accepts one connection and returns a raw
     /// `TcpStream`. Use [`crate::AsyncTcpStream::new`] to register that stream
-    /// for asynchronous reads or writes on the executor.
+    /// for asynchronous reads or writes on the executor. Accept has no timeout.
+    /// Dropping a pending accept removes its waiter.
     pub fn accept(&self) -> AsyncTcpStreamFuture<'_> {
         AsyncTcpStreamFuture::new(self)
     }

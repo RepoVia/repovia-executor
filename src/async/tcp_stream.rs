@@ -1,11 +1,12 @@
 //! A registered TCP stream with buffered reads and direct nonblocking writes.
 
+use std::cell::Cell;
 use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::task::LocalWaker;
 use std::time::Duration;
 
-use crate::executor::Registration;
+use crate::executor::{Operation, Registration};
 use crate::{AsyncReadLineFuture, AsyncWriteAllFuture, NetExecutor};
 
 /// A nonblocking TCP stream associated with one executor.
@@ -14,6 +15,7 @@ use crate::{AsyncReadLineFuture, AsyncWriteAllFuture, NetExecutor};
 /// the underlying socket directly. The registration has one readiness slot.
 pub struct AsyncTcpStream {
     registration: Registration,
+    timeout: Cell<Option<Duration>>,
     reader: BufReader<TcpStream>,
 }
 
@@ -31,18 +33,24 @@ impl AsyncTcpStream {
         let registration = executor.add(&stream)?;
         Ok(Self {
             registration,
+            timeout: Cell::new(None),
             reader: BufReader::new(stream),
         })
     }
 
-    /// Set a legacy waiter expiry measured from this call, or clear it with `None`.
+    /// Set the whole-operation limit for each subsequent [read](Self::read_line)
+    /// or [write](Self::write_all). The clock starts on first poll. Progress,
+    /// wakes and pauses between executor runs do not reset it. Default `None`
+    /// disables the limit. This does not affect synchronous [writes](Self::write).
     ///
-    /// This does not set an operation deadline. After a poller wait, expiry
-    /// can discard the socket's waiter without waking its task or returning a
-    /// timeout error. It does not shorten the poller's wait. After the executor
-    /// is dropped, this method has no effect.
+    /// Before each attempt (including buffered reads and empty writes), expiry
+    /// wins over readiness and returns `io::ErrorKind::TimedOut` (boxed for reads).
+    /// Zero expires immediately. An unrepresentable deadline returns
+    /// `InvalidInput`. An attempt already underway can finish. Timeout or
+    /// dropping the future removes its waiter but cannot restore consumed
+    /// bytes or retract a written prefix. No partial count is returned.
     pub fn set_timeout(&self, duration: Option<Duration>) {
-        self.registration.set_timeout(duration);
+        self.timeout.set(duration);
     }
 
     /// Arm one-shot read readiness, replacing any saved waiter.
@@ -52,22 +60,18 @@ impl AsyncTcpStream {
     ///
     /// Panics if arming readiness fails, including after the executor is dropped.
     pub fn register(&self, waker: LocalWaker) {
-        self.wait_readable(waker)
+        self.registration
+            .readable(waker)
             .expect("could not arm read readiness");
     }
 
-    pub(crate) fn wait_readable(&self, waker: LocalWaker) -> io::Result<()> {
-        self.registration.readable(waker)
-    }
-
-    pub(crate) fn wait_writable(&self, waker: LocalWaker) -> io::Result<()> {
-        self.registration.writable(waker)
-    }
-
-    // Keep mutable access internal: replacing the reader's socket would leave
-    // readiness tracking the old descriptor while reads use a different socket.
-    pub(crate) fn reader(&mut self) -> &mut BufReader<TcpStream> {
-        &mut self.reader
+    // Split the borrow so the operation guard can clean up independently
+    // of the buffered I/O. Never expose socket replacement to callers.
+    pub(crate) fn operation(&mut self) -> (Operation<'_>, &mut BufReader<TcpStream>) {
+        (
+            Operation::new(&self.registration, self.timeout.get()),
+            &mut self.reader,
+        )
     }
 
     /// Create a lazy future for one UTF-8 line, including its newline if present.
@@ -91,9 +95,9 @@ impl AsyncTcpStream {
     }
 
     /// Create a lazy future that writes the entire buffer across as many polls
-    /// as necessary. The result is `Some(())` on success or `None` on a write
-    /// failure or readiness registration failure. Failure does not undo bytes
-    /// already written. Success does not mean the peer has read the bytes.
+    /// as necessary. Returns `io::Result<()>` to distinguish [timeouts](Self::set_timeout),
+    /// socket and registration errors, and `WriteZero`. Success means the socket
+    /// accepted the bytes. The peer may still have to read them.
     pub fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> AsyncWriteAllFuture<'a> {
         AsyncWriteAllFuture::new(self, buf)
     }

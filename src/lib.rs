@@ -60,44 +60,33 @@
 //!   Registrations hold a weak reference to the executor and keep the poller
 //!   alive to remove their descriptors safely after shutdown.
 //!
-//! # Follow one localhost TCP read
+//! # Loopback echo on one thread
 //!
-//! Run `cargo run --locked --example tcp_wake` from the repository root. The
-//! lesson in `examples/tcp_wake.rs` expects `poll`, `Pending`, `readiness wake`,
-//! `repoll`, and `Ready("hello, executor!\n")` in that order.
+//! Run `cargo run --locked --example tcp_wake`. The example uses a bounded,
+//! blocking [connect](std::net::TcpStream::connect_timeout) during setup.
+//! It awaits [accept](AsyncTcpListener::accept), then runs client and server
+//! tasks on the same executor. Both use [write_all](AsyncTcpStream::write_all)
+//! and [read_line](AsyncTcpStream::read_line).
 //!
-//! 1. The example connects and accepts on `127.0.0.1` before driving tasks.
-//!    [`AsyncTcpStream::new`] makes the accepted socket nonblocking and registers
-//!    a duplicate descriptor under a unique key, with no interest armed yet.
-//! 2. The executor polls the `async move` task. Its `poll_fn` adapter polls the
-//!    [`AsyncTcpStream::read_line`] future with the task context. The buffered
-//!    reader has no bytes and the socket returns `WouldBlock`. The future arms
-//!    one-shot read interest, saves the current local waker under the socket
-//!    key, and returns `Pending`.
-//! 3. The adapter sees `Pending` and signals the client thread to send the line.
-//!    The client keeps the connection open until the reader finishes. The
-//!    executor receives the readable event, removes the saved waker by key,
-//!    and logs `readiness wake` just before calling it. The waker marks the
-//!    task ready for another poll.
-//! 4. The executor polls the task again. The read future retries I/O, consumes
-//!    bytes through the newline, and decodes them as UTF-8. `Ready(Ok(line))`
-//!    lets the task resume after `.await`. If it gets only part of the line
-//!    before `WouldBlock`, it keeps those bytes, rearms interest, and returns
-//!    `Pending` again.
+//! On `WouldBlock`, a future arms one-shot interest and saves the local waker
+//! before returning `Pending`. A wake schedules another poll. Readiness only
+//! means to retry. A read may still find a partial line and a write may only
+//! send a prefix. Each future remembers its progress and rearms if needed.
 //!
-//! Readiness means **try the nonblocking I/O again**, not **the operation is
-//! complete**. The next attempt can produce bytes, EOF, an error, or another
-//! `WouldBlock`. A readable event does not promise a full line.
+//! With [stream timeouts](AsyncTcpStream::set_timeout), the executor also
+//! wakes tasks at their deadlines, even in [run](NetExecutor::run). The
+//! earliest pending deadline bounds the poller wait. Each future checks its
+//! own deadline before retrying, even when readiness triggered the wake.
 //!
 //! # Limits
 //!
-//! This learning crate uses nightly `LocalWaker`. It has one waiter per socket
-//! registration, not separate read and write waiters. It does not provide a
-//! timer driver, general cancellation, or production scheduling. Spawned
-//! futures must be `'static` but need not be `Send`; their polls must not block
-//! the executor thread. [`NetExecutor::run_for`] does not interrupt a poll or
-//! cancel pending tasks. The legacy [`AsyncTcpStream::set_timeout`] setting
-//! can discard a waiter without returning a timeout error to the future.
+//! This learning crate uses nightly `LocalWaker` and one waiter per socket.
+//! Do not overlap reads, writes or manual registrations on a socket.
+//! Spawned futures must be `'static` but need not be `Send`. Polls must not
+//! block the executor thread. [run_for](NetExecutor::run_for) does not
+//! interrupt a poll, cancel tasks or pause their operation deadlines.
+//! Accept has no implicit timeout. There is no general timer or task
+//! cancellation API.
 
 #![feature(local_waker)]
 

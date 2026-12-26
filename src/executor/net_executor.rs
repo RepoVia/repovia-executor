@@ -14,11 +14,15 @@ use std::time::{Duration, Instant};
 use super::net_task::TaskWake;
 use crate::NetTask;
 
+struct Waiter {
+    waker: LocalWaker,
+    deadline: Option<Instant>,
+}
+
 struct NetExecutorInner {
     poller: Arc<Poller>,
     next_key: Cell<usize>,
-    waiters: RefCell<HashMap<usize, LocalWaker>>,
-    timeouts: RefCell<HashMap<usize, (Instant, Duration)>>,
+    waiters: RefCell<HashMap<usize, Waiter>>,
     tasks: RefCell<Vec<NetTask>>,
     running: Cell<bool>,
 }
@@ -47,7 +51,6 @@ impl NetExecutor {
             poller: Arc::new(Poller::new().expect("could not create the poller")),
             next_key: Cell::new(0),
             waiters: RefCell::new(HashMap::new()),
-            timeouts: RefCell::new(HashMap::new()),
             tasks: RefCell::new(Vec::new()),
             running: Cell::new(false),
         }))
@@ -174,37 +177,36 @@ impl Drop for Running<'_> {
 }
 
 impl NetExecutorInner {
-    /// Process one batch of readiness events, then check legacy expirations.
     fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
         events.clear();
+        let nearest = self
+            .waiters
+            .borrow()
+            .values()
+            .filter_map(|w| w.deadline)
+            .min();
+        let timeout = timeout
+            .into_iter()
+            .chain(nearest.map(|d| d.saturating_duration_since(Instant::now())))
+            .min();
         self.poller.wait(events, timeout)?;
+
+        // Both paths consume the same one-shot slot. Collect the whole batch
+        // before calling user wakers, which may change registrations.
+        let mut wakes = Vec::new();
+        let mut waiters = self.waiters.borrow_mut();
         for event in events.iter() {
-            // Take the one-shot waiter and release the map borrow before
-            // invoking it. A dropped registration has no waiter to dispatch.
-            let waker = self.waiters.borrow_mut().remove(&event.key);
-            if let Some(waker) = waker {
-                log::trace!(target: "repovia_executor::readiness", "readiness wake");
-                waker.wake();
+            if let Some(waiter) = waiters.remove(&event.key) {
+                wakes.push(waiter.waker);
             }
         }
-
-        // The caller supplies the poller wait duration; legacy expirations
-        // do not shorten it and are checked only after the poller returns.
-        // Legacy timeout behavior: discard the waiter, not a timeout result for its future.
-        let mut expired = Vec::new();
-        self.timeouts
-            .borrow_mut()
-            .retain(|&key, (start, duration)| {
-                if start.elapsed() >= *duration {
-                    expired.push(key);
-                    false
-                } else {
-                    true
-                }
-            });
-        for key in expired {
-            let waiter = self.waiters.borrow_mut().remove(&key);
-            drop(waiter);
+        let now = Instant::now();
+        for (_, waiter) in waiters.extract_if(|_, w| w.deadline.is_some_and(|d| d <= now)) {
+            wakes.push(waiter.waker);
+        }
+        drop(waiters);
+        for waker in wakes {
+            waker.wake();
         }
         Ok(())
     }
@@ -221,17 +223,11 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
-    /// Arm one-shot read interest and store the current local waker.
     pub(crate) fn readable(&self, waker: LocalWaker) -> io::Result<()> {
-        self.arm(Event::readable(self.key), waker)
+        self.arm(Event::readable(self.key), waker, None)
     }
 
-    /// Arm one-shot write interest and store the current local waker.
-    pub(crate) fn writable(&self, waker: LocalWaker) -> io::Result<()> {
-        self.arm(Event::writable(self.key), waker)
-    }
-
-    fn arm(&self, event: Event, waker: LocalWaker) -> io::Result<()> {
+    fn arm(&self, event: Event, waker: LocalWaker, deadline: Option<Instant>) -> io::Result<()> {
         let executor = self
             .executor
             .upgrade()
@@ -239,25 +235,81 @@ impl Registration {
         self.poller.modify(self.fd.as_ref().unwrap(), event)?;
         // Dispatch runs on this same thread, so it cannot take the event
         // between modify and insert. Drop the replaced waker outside the borrow.
-        let previous = executor.waiters.borrow_mut().insert(self.key, waker);
+        let previous = executor
+            .waiters
+            .borrow_mut()
+            .insert(self.key, Waiter { waker, deadline });
         drop(previous);
         Ok(())
     }
 
-    /// Set or clear an expiry measured from this call, not from an I/O attempt.
-    pub(crate) fn set_timeout(&self, duration: Option<Duration>) {
-        let Some(executor) = self.executor.upgrade() else {
-            return;
-        };
-        let mut timeouts = executor.timeouts.borrow_mut();
-        match duration {
-            Some(duration) => {
-                timeouts.insert(self.key, (Instant::now(), duration));
-            }
-            None => {
-                timeouts.remove(&self.key);
-            }
+    fn clear(&self) {
+        if let Some(executor) = self.executor.upgrade() {
+            let waiter = executor.waiters.borrow_mut().remove(&self.key);
+            drop(waiter);
         }
+    }
+}
+
+/// One future owns the retry state. A wake only schedules another attempt,
+/// so the absolute deadline must survive removal from the poller's map.
+pub(crate) struct Operation<'a> {
+    registration: &'a Registration,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    armed: bool,
+}
+
+impl<'a> Operation<'a> {
+    pub(crate) fn new(registration: &'a Registration, timeout: Option<Duration>) -> Self {
+        Self {
+            registration,
+            timeout,
+            deadline: None,
+            armed: false,
+        }
+    }
+
+    pub(crate) fn check(&mut self) -> io::Result<()> {
+        // A parent can repoll us even without a socket wake. Retire the old
+        // waiter before any success or error can finish this operation.
+        self.cancel_wait();
+        if let Some(limit) = self.timeout.take() {
+            self.deadline = Some(Instant::now().checked_add(limit).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TCP deadline overflow")
+            })?);
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_readable(&mut self, waker: LocalWaker) -> io::Result<()> {
+        self.wait(Event::readable(self.registration.key), waker)
+    }
+
+    pub(crate) fn wait_writable(&mut self, waker: LocalWaker) -> io::Result<()> {
+        self.wait(Event::writable(self.registration.key), waker)
+    }
+
+    fn wait(&mut self, event: Event, waker: LocalWaker) -> io::Result<()> {
+        self.registration.arm(event, waker, self.deadline)?;
+        self.armed = true;
+        Ok(())
+    }
+
+    fn cancel_wait(&mut self) {
+        if self.armed {
+            self.registration.clear();
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        self.cancel_wait();
     }
 }
 
@@ -269,11 +321,96 @@ impl Drop for Registration {
             std::mem::forget(fd);
             log::error!("Could not remove socket registration: {error}");
         }
-        let Some(executor) = self.executor.upgrade() else {
-            return;
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AsyncTcpListener, AsyncTcpStream};
+    use std::io::Write;
+    use std::net::{Shutdown, TcpStream};
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn progress_keeps_first_poll_deadline_and_drop_removes_waiters() {
+        let executor = NetExecutor::new();
+        let waiters = &executor.0.waiters;
+        let mut cx = Context::from_waker(Waker::noop());
+        let listener = AsyncTcpListener::new(0, executor.clone()).unwrap();
+        let mut accept = listener.accept();
+        assert!(Pin::new(&mut accept).poll(&mut cx).is_pending());
+        assert_eq!(waiters.borrow().len(), 1);
+        drop(accept);
+        assert!(waiters.borrow().is_empty());
+
+        let limit = Duration::from_secs(5);
+        let mut peer =
+            TcpStream::connect_timeout(&listener.listener().local_addr().unwrap(), limit).unwrap();
+        peer.set_write_timeout(Some(limit)).unwrap();
+        let (socket, _) = listener.listener().accept().unwrap();
+        let mut stream = AsyncTcpStream::new(socket, executor.clone()).unwrap();
+        stream.set_timeout(Some(limit));
+        let deadline = || waiters.borrow().values().next().unwrap().deadline.unwrap();
+        let mut read = stream.read_line();
+        let earliest = Instant::now() + limit;
+        assert!(Pin::new(&mut read).poll(&mut cx).is_pending());
+        let first = deadline();
+        assert!(first >= earliest);
+        peer.write_all(b"partial").unwrap();
+        assert!(Pin::new(&mut read).poll(&mut cx).is_pending());
+        assert_eq!(deadline(), first);
+        drop(read);
+        assert!(waiters.borrow().is_empty());
+
+        // Completion on a manual repoll must clean up even before future drop.
+        let mut read = stream.read_line();
+        assert!(Pin::new(&mut read).poll(&mut cx).is_pending());
+        peer.write_all(b"next\n").unwrap();
+        assert!(
+            matches!(Pin::new(&mut read).poll(&mut cx), Poll::Ready(Ok(line)) if line == "next\n")
+        );
+        assert!(waiters.borrow().is_empty());
+    }
+
+    #[test]
+    fn cancelled_write_releases_deadline_and_next_write_reports_socket_error() {
+        let executor = NetExecutor::new();
+        let listener = AsyncTcpListener::new(0, executor.clone()).unwrap();
+        let limit = Duration::from_secs(5);
+        let _peer =
+            TcpStream::connect_timeout(&listener.listener().local_addr().unwrap(), limit).unwrap();
+        let (socket, _) = listener.listener().accept().unwrap();
+        let control = socket.try_clone().unwrap();
+        let mut stream = AsyncTcpStream::new(socket, executor.clone()).unwrap();
+        stream.set_timeout(Some(limit));
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = vec![0; 16 * 1024 * 1024];
+        let mut write = stream.write_all(&payload);
+        let deadline = || {
+            executor
+                .0
+                .waiters
+                .borrow()
+                .values()
+                .next()
+                .unwrap()
+                .deadline
+                .unwrap()
         };
-        executor.timeouts.borrow_mut().remove(&self.key);
-        let waiter = executor.waiters.borrow_mut().remove(&self.key);
-        drop(waiter);
+        assert!(Pin::new(&mut write).poll(&mut cx).is_pending());
+        let first = deadline();
+        assert!(Pin::new(&mut write).poll(&mut cx).is_pending());
+        assert_eq!(deadline(), first);
+        drop(write);
+        assert!(executor.0.waiters.borrow().is_empty());
+
+        control.shutdown(Shutdown::Write).unwrap();
+        let mut write = stream.write_all(b"x");
+        assert!(
+            matches!(Pin::new(&mut write).poll(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
     }
 }
