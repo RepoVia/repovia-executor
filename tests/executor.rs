@@ -581,3 +581,138 @@ fn write_resumes_after_backpressure() {
 fn run_wakes_blocked_write_on_timeout_and_stream_recovers() {
     assert_returns(|| backpressure(true));
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    Ready,
+    Timeout,
+    Cancel,
+}
+
+// Poll once before allowing any peer I/O. Cancellation takes place on the
+// next executor pass, after both tasks have installed their own wakers.
+async fn stalled<F: Future>(future: F, cancel: bool) -> Option<F::Output> {
+    let mut future = pin!(future);
+    let mut first = true;
+    poll_fn(|cx| {
+        if first {
+            first = false;
+            assert!(future.as_mut().poll(cx).is_pending());
+            if cancel {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        } else if cancel {
+            Poll::Ready(None)
+        } else {
+            future.as_mut().poll(cx).map(Some)
+        }
+    })
+    .await
+}
+
+fn split_pair(read_first: bool, finish: Finish) {
+    let executor = NetExecutor::new();
+    let (peer, stream) = stream_pair(&executor);
+    let mut drain = AsyncTcpStream::new(peer.try_clone().unwrap(), executor.clone()).unwrap();
+    let (mut reader, mut writer) = stream.into_split().unwrap();
+    let short = Some(Duration::from_millis(100));
+    if finish == Finish::Timeout {
+        if read_first {
+            reader.set_timeout(short);
+        } else {
+            writer.set_timeout(short);
+        }
+    }
+    let (done, results) = channel();
+    let read_done = done.clone();
+    let size = 16 * 1024 * 1024;
+    let drained = done.clone();
+    let drain_peer = async move {
+        let line = drain.read_line().await.unwrap();
+        assert_eq!(line.len(), size);
+        assert!(line.ends_with('\n'));
+        drained.send("drained").unwrap();
+    };
+    let mut reply = peer.try_clone().unwrap();
+
+    // The first task to finish releases the other by sending a line or
+    // draining the peer. Neither task polls the other task's future.
+    let read_end = if read_first { finish } else { Finish::Ready };
+    let write_end = if read_first { Finish::Ready } else { finish };
+    let (after_read, initial_drain) = if read_first {
+        (Some(drain_peer), None)
+    } else {
+        (None, Some(drain_peer))
+    };
+    executor.clone().spawn(async move {
+        let result = stalled(reader.read_line(), read_end == Finish::Cancel).await;
+        match read_end {
+            Finish::Ready => assert_eq!(
+                result.unwrap().unwrap(),
+                if read_first { "" } else { "reply\n" }
+            ),
+            Finish::Timeout => assert_eq!(
+                read_error(result.unwrap().unwrap_err()),
+                ErrorKind::TimedOut
+            ),
+            Finish::Cancel => assert!(result.is_none()),
+        }
+        drop(reader);
+        read_done.send("read").unwrap();
+        if let Some(drain) = after_read {
+            drain.await;
+        }
+    });
+    executor.clone().spawn(async move {
+        let mut data = vec![b'x'; size];
+        data[size - 1] = b'\n';
+        let result = stalled(writer.write_all(&data), write_end == Finish::Cancel).await;
+        match write_end {
+            Finish::Ready => result.unwrap().unwrap(),
+            Finish::Timeout => assert_eq!(result.unwrap().unwrap_err().kind(), ErrorKind::TimedOut),
+            Finish::Cancel => assert!(result.is_none()),
+        }
+        drop(writer);
+        done.send("write").unwrap();
+        if !read_first {
+            reply.write_all(b"reply\n").unwrap();
+        }
+    });
+    // Spawn last so both directions hit Pending before triggering readiness.
+    executor.clone().spawn(async move {
+        if finish == Finish::Ready {
+            if let Some(drain) = initial_drain {
+                drain.await;
+            } else {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+        }
+    });
+    executor.run_for(Duration::from_secs(5));
+    let mut results = results.try_iter().collect::<Vec<_>>();
+    if write_end == Finish::Ready {
+        assert!(results.contains(&"drained"));
+        results.retain(|event| *event != "drained");
+    }
+    let expected = if read_first {
+        ["read", "write"]
+    } else {
+        ["write", "read"]
+    };
+    assert_eq!(results, expected);
+}
+
+#[test]
+fn split_read_finishes_while_write_is_backpressured() {
+    split_pair(true, Finish::Ready);
+    split_pair(true, Finish::Timeout);
+    split_pair(true, Finish::Cancel);
+}
+
+#[test]
+fn split_write_finishes_while_read_is_pending() {
+    split_pair(false, Finish::Ready);
+    split_pair(false, Finish::Timeout);
+    split_pair(false, Finish::Cancel);
+}

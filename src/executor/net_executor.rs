@@ -223,15 +223,24 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    // Separate keys and descriptors give the two directions independent
+    // one-shot arms. Dispatching one leaves the other armed in the OS.
+    pub(crate) fn sibling(&self, source: &impl AsFd) -> io::Result<Self> {
+        NetExecutor(self.executor()?).add(source)
+    }
+
+    fn executor(&self) -> io::Result<Rc<NetExecutorInner>> {
+        self.executor
+            .upgrade()
+            .ok_or_else(|| io::Error::other("executor has been dropped"))
+    }
+
     pub(crate) fn readable(&self, waker: LocalWaker) -> io::Result<()> {
         self.arm(Event::readable(self.key), waker, None)
     }
 
     fn arm(&self, event: Event, waker: LocalWaker, deadline: Option<Instant>) -> io::Result<()> {
-        let executor = self
-            .executor
-            .upgrade()
-            .ok_or_else(|| io::Error::other("executor has been dropped"))?;
+        let executor = self.executor()?;
         self.poller.modify(self.fd.as_ref().unwrap(), event)?;
         // Dispatch runs on this same thread, so it cannot take the event
         // between modify and insert. Drop the replaced waker outside the borrow.

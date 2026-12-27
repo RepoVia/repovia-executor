@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 
 use crate::{executor::Operation, AsyncTcpStream};
 
-/// Future that writes a borrowed buffer to an exclusively borrowed stream.
+/// Future that writes a borrowed buffer to the exclusively borrowed write side.
 pub struct AsyncWriteAllFuture<'a> {
     operation: Operation<'a>,
     stream: &'a TcpStream,
@@ -19,9 +19,17 @@ impl<'a> AsyncWriteAllFuture<'a> {
     /// Borrow the stream and buffer without writing to the socket yet.
     pub fn new(stream: &'a mut AsyncTcpStream, buf: &'a [u8]) -> Self {
         let (operation, reader) = stream.operation();
+        Self::from_parts(operation, reader.get_ref(), buf)
+    }
+
+    pub(crate) fn from_parts(
+        operation: Operation<'a>,
+        stream: &'a TcpStream,
+        buf: &'a [u8],
+    ) -> Self {
         Self {
             operation,
-            stream: reader.get_ref(),
+            stream,
             remaining: buf,
         }
     }

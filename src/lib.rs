@@ -80,8 +80,10 @@
 //!
 //! # Limits
 //!
-//! This learning crate uses nightly `LocalWaker` and one waiter per socket.
-//! Do not overlap reads, writes or manual registrations on a socket.
+//! This learning crate uses nightly `LocalWaker` and one waiter per registration.
+//! [AsyncTcpStream::into_split] gives each direction its own registration
+//! for one concurrent reader and writer. Do not overlap manual registrations
+//! with reads or run multiple accepts on a listener.
 //! Spawned futures must be `'static` but need not be `Send`. Polls must not
 //! block the executor thread. [run_for](NetExecutor::run_for) does not
 //! interrupt a poll, cancel tasks or pause their operation deadlines.
@@ -97,7 +99,7 @@ use crate::executor::NetTask;
 
 mod r#async;
 pub use crate::r#async::tcp_listener::AsyncTcpListener;
-pub use crate::r#async::tcp_stream::AsyncTcpStream;
+pub use crate::r#async::tcp_stream::{AsyncTcpStream, ReadHalf, WriteHalf};
 
 mod futures;
 use crate::futures::AsyncReadLineFuture;
