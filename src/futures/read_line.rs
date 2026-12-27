@@ -2,26 +2,30 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::io::{BufRead, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::net::TcpStream;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::AsyncTcpStream;
+use crate::{executor::Operation, AsyncTcpStream};
 
 /// Reads one UTF-8 line while holding an exclusive borrow of the stream.
 ///
 /// Bytes consumed before `Pending` stay in this future. Dropping it at that
 /// point does not put those bytes back into the stream's buffer.
 pub struct AsyncReadLineFuture<'a> {
-    stream: &'a mut AsyncTcpStream,
+    operation: Operation<'a>,
+    reader: &'a mut BufReader<TcpStream>,
     bytes: Vec<u8>,
 }
 
 impl<'a> AsyncReadLineFuture<'a> {
     /// Create a line future without reading from the socket yet.
     pub fn new(stream: &'a mut AsyncTcpStream) -> Self {
+        let (operation, reader) = stream.operation();
         Self {
-            stream,
+            operation,
+            reader,
             bytes: Vec::new(),
         }
     }
@@ -32,10 +36,11 @@ impl Future for AsyncReadLineFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let reader = this.stream.reader();
+        let reader = &mut this.reader;
         // Drain buffered data first. fill_buf reads from the socket only when
         // the buffer is empty; an empty successful result means EOF.
         loop {
+            this.operation.check()?;
             match reader.fill_buf() {
                 Ok([]) => break,
                 Ok(buf) => {
@@ -52,7 +57,7 @@ impl Future for AsyncReadLineFuture<'_> {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     // Keep partial bytes and rearm one-shot interest on each
                     // WouldBlock. If arming fails, `?` returns Ready with the error.
-                    this.stream.wait_readable(ctx.local_waker().clone())?;
+                    this.operation.wait_readable(ctx.local_waker().clone())?;
                     return Poll::Pending;
                 }
                 Err(error) => return Poll::Ready(Err(error.into())),

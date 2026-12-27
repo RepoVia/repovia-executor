@@ -1,54 +1,54 @@
 //! Writes a buffer to a TCP stream, resuming at the first unwritten byte.
 
 use std::future::Future;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
+use std::net::TcpStream;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::AsyncTcpStream;
+use crate::{executor::Operation, AsyncTcpStream};
 
 /// Future that writes a borrowed buffer to an exclusively borrowed stream.
-///
-/// It reports `Some(())` once the socket accepts all bytes. `None` reports a
-/// failure and does not undo a partial write.
 pub struct AsyncWriteAllFuture<'a> {
-    stream: &'a mut AsyncTcpStream,
-    buf: &'a [u8],
-    cursor: usize,
+    operation: Operation<'a>,
+    stream: &'a TcpStream,
+    remaining: &'a [u8],
 }
 
 impl<'a> AsyncWriteAllFuture<'a> {
     /// Borrow the stream and buffer without writing to the socket yet.
     pub fn new(stream: &'a mut AsyncTcpStream, buf: &'a [u8]) -> Self {
+        let (operation, reader) = stream.operation();
         Self {
-            stream,
-            buf,
-            cursor: 0,
+            operation,
+            stream: reader.get_ref(),
+            remaining: buf,
         }
     }
 }
 
 impl Future for AsyncWriteAllFuture<'_> {
-    type Output = Option<()>;
+    type Output = io::Result<()>;
 
-    fn poll(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-        // The cursor survives Pending so a retry never sends the prefix twice.
-        while self.cursor < self.buf.len() {
-            match self.stream.write(&self.buf[self.cursor..]) {
-                Ok(0) => return Poll::Ready(None),
-                Ok(written) => self.cursor += written,
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Retain only the unwritten suffix across polls.
+        let this = self.get_mut();
+        loop {
+            this.operation.check()?;
+            if this.remaining.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            match this.stream.write(this.remaining) {
+                Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                Ok(n) if n == this.remaining.len() => return Poll::Ready(Ok(())),
+                Ok(n) => this.remaining = &this.remaining[n..],
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    // Wait for send buffer space, not incoming data. If arming
-                    // fails, finish with None rather than waiting for no wake.
-                    if self.stream.wait_writable(ctx.local_waker().clone()).is_ok() {
-                        return Poll::Pending;
-                    }
-                    return Poll::Ready(None);
+                    this.operation.wait_writable(ctx.local_waker().clone())?;
+                    return Poll::Pending;
                 }
-                Err(_) => return Poll::Ready(None),
+                Err(error) => return Poll::Ready(Err(error)),
             }
         }
-        Poll::Ready(Some(()))
     }
 }

@@ -1,9 +1,9 @@
 #![feature(local_waker)]
 
-use repovia_executor::{AsyncTcpStream, NetExecutor};
+use repovia_executor::{AsyncTcpListener, AsyncTcpStream, NetExecutor};
 use std::cell::RefCell;
 use std::future::{poll_fn, Future};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::pin::pin;
 use std::rc::Rc;
@@ -309,6 +309,7 @@ fn dropping_executor_drops_task_with_armed_read() {
     let mut stream = AsyncTcpStream::new(server, executor.clone()).unwrap();
     let probe = Rc::new(());
     let task_lifetime = Rc::downgrade(&probe);
+    stream.set_timeout(Some(LONG_BUDGET));
     let (pending_tx, pending_rx) = channel();
 
     executor.clone().spawn(async move {
@@ -353,4 +354,230 @@ fn stream_outlives_executor_but_cannot_arm_another_read() {
     ));
     drop(stream);
     assert_eq!(client.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn accept_then_read_each_need_a_readiness_wake() {
+    let executor = NetExecutor::new();
+    let listener = AsyncTcpListener::new(0, executor.clone()).unwrap();
+    let address = listener.listener().local_addr().unwrap();
+    let (tx, rx) = channel();
+    executor.clone().spawn(async move {
+        let mut accept = pin!(listener.accept());
+        let mut client = None;
+        let socket = poll_fn(|cx| {
+            let result = accept.as_mut().poll(cx);
+            if result.is_pending() && client.is_none() {
+                client = Some(TcpStream::connect_timeout(&address, LIMIT).unwrap());
+            }
+            result
+        })
+        .await
+        .unwrap();
+        tx.send((socket, client.unwrap())).unwrap();
+    });
+    executor.run_for(LIMIT);
+    let (socket, mut client) = rx.try_recv().unwrap();
+    client.set_write_timeout(Some(LIMIT)).unwrap();
+    let mut stream = AsyncTcpStream::new(socket, executor.clone()).unwrap();
+    let (tx, rx) = channel();
+    executor.clone().spawn(async move {
+        let mut read = pin!(stream.read_line());
+        let mut polls = 0;
+        let line = poll_fn(|cx| {
+            polls += 1;
+            let result = read.as_mut().poll(cx);
+            if polls == 1 {
+                assert!(result.is_pending());
+                // No self-wake or timer. Only the socket can schedule a repoll.
+                client.write_all(b"hello\n").unwrap();
+            }
+            result
+        })
+        .await
+        .unwrap();
+        assert!(polls >= 2);
+        tx.send(line).unwrap();
+    });
+    executor.run_for(LIMIT);
+    assert_eq!(rx.try_recv().unwrap(), "hello\n");
+}
+
+fn stream_pair(executor: &NetExecutor) -> (TcpStream, AsyncTcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (peer, socket) = tcp_pair(&listener);
+    peer.set_read_timeout(Some(LIMIT)).unwrap();
+    (peer, AsyncTcpStream::new(socket, executor.clone()).unwrap())
+}
+
+fn read_error(error: Box<dyn std::error::Error>) -> ErrorKind {
+    error.downcast::<io::Error>().unwrap().kind()
+}
+
+#[test]
+fn run_wakes_partial_read_on_timeout_then_reuses_stream() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        let (mut peer, mut stream) = stream_pair(&executor);
+        // The short deadline must win even with another socket asleep.
+        let (mut signal, mut other) = stream_pair(&executor);
+        other.set_timeout(Some(LONG_BUDGET));
+        executor.clone().spawn(async move {
+            assert_eq!(other.read_line().await.unwrap(), "done\n");
+        });
+        peer.write_all(b"discard").unwrap();
+        stream.set_timeout(Some(Duration::from_millis(60)));
+        executor.clone().spawn(async move {
+            let mut polls = 0;
+            let error = {
+                let mut read = pin!(stream.read_line());
+                poll_fn(|cx| {
+                    polls += 1;
+                    let result = read.as_mut().poll(cx);
+                    if polls == 1 {
+                        assert!(result.is_pending());
+                    }
+                    result
+                })
+                .await
+                .unwrap_err()
+            };
+            assert_eq!(read_error(error), ErrorKind::TimedOut);
+            assert!(polls >= 2);
+            signal.write_all(b"done\n").unwrap();
+            stream.set_timeout(None);
+            peer.write_all(b"ok\nlast").unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(stream.read_line().await.unwrap(), "ok\n");
+            assert_eq!(stream.read_line().await.unwrap(), "last");
+            assert_eq!(stream.read_line().await.unwrap(), "");
+        });
+        executor.run();
+    });
+}
+
+#[test]
+fn paused_deadline_beats_new_readiness_on_resume() {
+    assert_returns(|| {
+        let executor = NetExecutor::new();
+        let (mut peer, mut stream) = stream_pair(&executor);
+        let limit = Duration::from_millis(150);
+        stream.set_timeout(Some(limit));
+        let (tx, rx) = channel();
+        executor.clone().spawn(async move {
+            let error = stream.read_line().await.unwrap_err();
+            assert_eq!(read_error(error), ErrorKind::TimedOut);
+            tx.send(stream.read_line().await.unwrap()).unwrap();
+        });
+        executor.run_for(Duration::from_millis(30));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        // Let real time elapse with the driver stopped.
+        thread::sleep(limit);
+        peer.write_all(b"still here\n").unwrap();
+        executor.run();
+        assert_eq!(rx.try_recv().unwrap(), "still here\n");
+    });
+}
+
+#[test]
+fn invalid_and_zero_limits_do_no_io() {
+    let executor = NetExecutor::new();
+    let (mut peer, mut stream) = stream_pair(&executor);
+    peer.write_all(b"\xff\nok\n").unwrap();
+    let (tx, rx) = channel();
+    executor.clone().spawn(async move {
+        for (limit, kind) in [
+            (Duration::ZERO, ErrorKind::TimedOut),
+            (Duration::MAX, ErrorKind::InvalidInput),
+        ] {
+            stream.set_timeout(Some(limit));
+            assert_eq!(read_error(stream.read_line().await.unwrap_err()), kind);
+            assert_eq!(stream.write_all(b"x").await.unwrap_err().kind(), kind);
+            assert_eq!(stream.write_all(b"").await.unwrap_err().kind(), kind);
+        }
+        stream.set_timeout(None);
+        assert!(stream
+            .read_line()
+            .await
+            .unwrap_err()
+            .is::<std::string::FromUtf8Error>());
+        assert_eq!(stream.read_line().await.unwrap(), "ok\n");
+        stream.write_all(b"y").await.unwrap();
+        tx.send(()).unwrap();
+    });
+    executor.run_for(LIMIT);
+    rx.try_recv().unwrap();
+    let mut data = Vec::new();
+    peer.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"y");
+}
+
+// Withhold all peer reads until the write actually pends. A payload larger
+// than typical Linux loopback queues gives us a partial write to resume.
+fn backpressure(timeout: bool) {
+    let executor = NetExecutor::new();
+    let (mut peer, mut stream) = stream_pair(&executor);
+    let mut payload = vec![0; 16 * 1024 * 1024];
+    for (i, block) in payload.as_chunks_mut::<1024>().0.iter_mut().enumerate() {
+        block[..8].copy_from_slice(&(i as u64).to_le_bytes());
+    }
+    let payload = Rc::new(payload);
+    let (start, drain) = channel();
+    let reader = thread::spawn(move || {
+        drain.recv_timeout(LIMIT).unwrap();
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).unwrap();
+        data
+    });
+    if timeout {
+        stream.set_timeout(Some(Duration::from_millis(100)));
+    }
+    let expected = payload.clone();
+    executor.clone().spawn(async move {
+        let mut pending = false;
+        let result = {
+            let mut write = pin!(stream.write_all(&payload));
+            poll_fn(|cx| {
+                let result = write.as_mut().poll(cx);
+                if result.is_pending() && !pending {
+                    pending = true;
+                    if !timeout {
+                        start.send(()).unwrap();
+                    }
+                }
+                result
+            })
+            .await
+        };
+        assert!(pending, "payload did not force backpressure");
+        if timeout {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+            start.send(()).unwrap();
+            stream.set_timeout(None);
+        } else {
+            result.unwrap();
+        }
+        stream.write_all(b"end").await.unwrap();
+    });
+    executor.run();
+    let mut data = reader.join().unwrap();
+    assert!(data.ends_with(b"end"));
+    data.truncate(data.len() - 3);
+    assert!(expected.starts_with(&data));
+    if timeout {
+        assert!(!data.is_empty() && data.len() < expected.len());
+    } else {
+        assert_eq!(data.len(), expected.len());
+    }
+}
+
+#[test]
+fn write_resumes_after_backpressure() {
+    assert_returns(|| backpressure(false));
+}
+
+#[test]
+fn run_wakes_blocked_write_on_timeout_and_stream_recovers() {
+    assert_returns(|| backpressure(true));
 }

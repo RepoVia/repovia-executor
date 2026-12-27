@@ -6,7 +6,7 @@ use std::pin::Pin;
 mod net_executor;
 mod net_task;
 
-pub(crate) use net_executor::Registration;
+pub(crate) use net_executor::{Operation, Registration};
 
 pub use net_executor::NetExecutor;
 pub use net_task::NetTask;

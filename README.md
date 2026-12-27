@@ -1,8 +1,7 @@
 # repovia-executor
 
-A small Rust executor for learning how a future waits for TCP data. The lesson
-uses one local client, one server stream, and one `AsyncTcpStream::read_line()`
-future. It does not need an external server.
+A small Rust executor for learning how futures wait for TCP I/O. The example
+runs a loopback echo server and client on one OS thread.
 
 ## Build, test, and run on Linux
 
@@ -18,31 +17,40 @@ cargo test --locked
 cargo run --locked --example tcp_wake
 ```
 
-Expected example output:
+The example prints `Client received: hello, executor!` on success. It uses
+standard blocking `TcpStream::connect_timeout` only for bounded setup on
+`127.0.0.1`. Async connect is outside this example. A first executor run
+awaits `accept`. A second runs both tasks using `write_all` and `read_line`.
+Each phase has a five-second budget. The example checks task results and
+reports errors or unfinished work.
 
-```text
-poll
-Pending
-readiness wake
-repoll
-Ready("hello, executor!\n")
-```
+## What causes another poll?
 
-## What causes the second poll?
+On `WouldBlock`, the future saves the task's local waker, arms one-shot
+read or write interest and returns `Pending`. The executor takes the waiter
+when the OS reports readiness and wakes the task. On the next poll, the
+future retries I/O. It might have to wait again. The tests delay a connection
+and a line until the respective futures return `Pending`, and hold back peer
+reads until a large write actually stalls.
 
-1. `spawn` makes the task ready for its first poll. `read_line` tries a
-   nonblocking read. With no data yet, the socket returns `WouldBlock`.
-2. The future arms one-shot read interest, saves the current waker, and returns
-   `Pending`. The example observes this result before it lets the client send.
-3. The OS reports read readiness. The executor takes the saved waker and emits
-   `readiness wake` where it calls that waker. The client does not emit this event.
-4. The wake marks the task ready to poll. It does not run the future. The executor
-   polls again, and the future returns `Ready` with the line. In general, a
-   readiness event can still lead to another `Pending`.
+## Stream deadlines
 
-The example test checks this exact trace and one completion. It also checks that
-both the executor and the client finish before the deadline. The example and the
-regression tests use signals, not fixed sleeps, to order the reads and writes.
+`stream.set_timeout(Some(duration))` gives each subsequent `read_line` or
+`write_all` one deadline starting at its first poll. This covers the entire
+line or buffer. Partial progress and repeated wakes never extend the limit.
+`None` (the default) disables it. Synchronous `write`, manual registration
+and listener `accept` have no such timeout.
+
+- Before each attempt, expiry takes priority over readiness, even for buffered
+  reads or empty writes. Zero immediately returns `TimedOut`. A deadline that
+  overflows `Instant` returns `InvalidInput`. An attempt in progress can finish.
+- The executor scans waiters for the earliest deadline and limits its poller
+  wait even during `run`. A shorter `run_for` budget leaves the operation
+  pending. Time continues to count while the executor is stopped.
+- Dropping a pending future cancels its wait. After cancellation or timeout,
+  the socket can be reused, but consumed bytes are lost and already written
+  bytes may reach the peer. No partial count is returned. Retrying an entire
+  message can duplicate a prefix.
 
 ## Design and trade-offs
 
@@ -59,9 +67,8 @@ regression tests use signals, not fixed sleeps, to order the reads and writes.
   from the poller before closing it. If deletion fails, it logs an error and
   leaves the duplicate open to preserve the poller's lifetime contract.
   After the last executor handle drops, direct socket I/O still works. If an
-  operation would block, arming readiness fails. Reads and accepts return an
-  error, `write_all` returns `None`, and explicit `register` calls panic.
-  `set_timeout` has no effect after shutdown.
+  operation would block, arming readiness fails. Async operations return an
+  error and explicit `register` calls panic.
 - `read_line` retains bytes across polls and decodes UTF-8 only when it has a
   full line or reaches EOF. It includes the newline, returns an empty string at
   EOF with no bytes left, and has no maximum line length.
@@ -81,8 +88,7 @@ regression tests use signals, not fixed sleeps, to order the reads and writes.
 - There is one readiness waiter per socket. Concurrent operations on one
   socket, general cancellation, and production scheduling are not supported.
   Futures that require another runtime's I/O or timer driver do not work here.
-- Async accept and write remain available but are not part of the lesson.
-  `write_all` now waits for write readiness, but the milestone does not verify
-  behavior under write backpressure. Do not use `set_timeout` as an operation
-  deadline: the legacy method can discard a waiter without returning a timeout
-  to the future. The example uses its own overall deadline instead.
+- **Breaking change:** `write_all().await` now returns `io::Result<()>` in
+  place of `Option<()>` so callers can distinguish `TimedOut`, `WriteZero`,
+  socket errors and registration failures. Reads retain their boxed error
+  type. Downcast to `std::io::Error` to inspect the timeout kind.
