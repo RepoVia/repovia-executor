@@ -266,6 +266,8 @@ pub(crate) struct Operation<'a> {
     registration: &'a Registration,
     timeout: Option<Duration>,
     deadline: Option<Instant>,
+    // Dispatch may already have taken the waiter. This flag means we still
+    // owe a cleanup check, even if the key is now absent.
     armed: bool,
 }
 
